@@ -1,6 +1,9 @@
 import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { globSync } from "tinyglobby";
+import { LOG_PREFIX } from "./constants.js";
+import { escapeRegExp } from "./regexp.js";
+import { bundlerOptionsKey, parseViteMajor, singleChunkOutput } from "./vite-compat.js";
 
 export interface GasDialogItem {
   /**
@@ -32,10 +35,6 @@ export interface GasDialogsConfig {
 
 export type GasDialogsOption = string | string[] | GasDialogItem[] | GasDialogsConfig;
 
-function escapeRegExp(string: string): string {
-  return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 type BundleAsset = { type: string; source?: string | Buffer; code?: string };
 type AssetBundle = Record<string, BundleAsset>;
 
@@ -49,13 +48,28 @@ function inlineCssAssets(html: string, bundle: AssetBundle, deleteFiles: boolean
         `<link[^>]*?href=["'][^"']*?${escapeRegExp(fileBasename)}["'][^>]*?>`,
         "gi",
       );
-      result = result.replace(re, `<style>${css}</style>`);
-      if (deleteFiles) {
+      // Function replacer: a string replacement would expand `$&`, `$'` etc. inside the CSS
+      const replaced = result.replace(re, () => `<style>${css}</style>`);
+      if (deleteFiles && replaced !== result) {
         delete bundle[k];
       }
+      result = replaced;
     }
   }
   return result;
+}
+
+/**
+ * Rebuild the tag without `src`/`crossorigin` but keep `type="module"`:
+ * Vite places the entry script in <head>, and only module scripts are deferred
+ * until the DOM is parsed.
+ */
+function inlineScriptTag(tag: string, code: string): string {
+  const attrs = tag
+    .replace(/^<script|><\/script>$/gi, "")
+    .replace(/\s(?:src|crossorigin)(?:=(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi, "")
+    .trimEnd();
+  return `<script${attrs}>${code}</script>`;
 }
 
 function inlineJsChunks(html: string, bundle: AssetBundle, deleteFiles: boolean): string {
@@ -68,10 +82,11 @@ function inlineJsChunks(html: string, bundle: AssetBundle, deleteFiles: boolean)
         `<script[^>]*?src=["'][^"']*?${escapeRegExp(fileBasename)}["'][^>]*?></script>`,
         "gi",
       );
-      result = result.replace(re, `<script>${code}</script>`);
-      if (deleteFiles) {
+      const replaced = result.replace(re, (tag) => inlineScriptTag(tag, code));
+      if (deleteFiles && replaced !== result) {
         delete bundle[k];
       }
+      result = replaced;
     }
   }
   return result;
@@ -91,19 +106,23 @@ export function createSingleFileHtmlPlugin(options: SingleFileHtmlPluginOptions 
   return {
     name: "gas:html-singlefile",
     enforce: "post" as const,
-    generateBundle(_outputOptions: unknown, bundle: AssetBundle) {
-      const htmlEntry = Object.entries(bundle).find(
-        ([k, v]) => v.type === "asset" && k.endsWith(".html") && typeof v.source === "string",
-      );
-      if (!htmlEntry || typeof htmlEntry[1].source !== "string") return;
+    generateBundle: {
+      // Vite's own generateBundle hooks (vite:build-import-analysis) rewrite
+      // `__VITE_PRELOAD__` markers in chunk code; inlining before them would
+      // copy the unresolved marker into the HTML and throw at runtime.
+      order: "post" as const,
+      handler(_outputOptions: unknown, bundle: AssetBundle) {
+        const htmlAsset = Object.entries(bundle).find(
+          ([k, v]) => v.type === "asset" && k.endsWith(".html") && typeof v.source === "string",
+        )?.[1];
+        if (typeof htmlAsset?.source !== "string") return;
 
-      const htmlAssetEntry = htmlEntry[1];
-      const rawSource = htmlAssetEntry.source;
-      let html = typeof rawSource === "string" ? rawSource : (rawSource?.toString("utf-8") ?? "");
-      html = inlineCssAssets(html, bundle, deleteInlinedFiles);
-      html = inlineJsChunks(html, bundle, deleteInlinedFiles);
-      html = html.replace(/<link[^>]*?rel=["']modulepreload["'][^>]*?>\s*/gi, "");
-      htmlAssetEntry.source = html;
+        let html = htmlAsset.source;
+        html = inlineCssAssets(html, bundle, deleteInlinedFiles);
+        html = inlineJsChunks(html, bundle, deleteInlinedFiles);
+        html = html.replace(/<link[^>]*?rel=["']modulepreload["'][^>]*?>\s*/gi, "");
+        htmlAsset.source = html;
+      },
     },
   };
 }
@@ -133,6 +152,9 @@ function resolveSingleEntry(
   sharedPlugins?: unknown[],
 ): ResolvedDialog[] {
   const matches = globSync(pattern, { cwd: rootDir });
+  if (matches.length === 0) {
+    console.warn(`${LOG_PREFIX} Dialog pattern "${pattern}" matched no files.`);
+  }
   return matches.map((match) => {
     const absMatch = resolve(rootDir, match);
     return {
@@ -153,13 +175,10 @@ function normalizeDialogOption(option: GasDialogsOption): {
   if (Array.isArray(option)) {
     return { entries: option };
   }
-  if (typeof option === "object" && option !== null && "entries" in option) {
-    return {
-      entries: Array.isArray(option.entries) ? option.entries : [option.entries],
-      sharedPlugins: option.plugins,
-    };
-  }
-  return { entries: [] };
+  return {
+    entries: Array.isArray(option.entries) ? option.entries : [option.entries],
+    sharedPlugins: option.plugins,
+  };
 }
 
 export function resolveDialogEntries(option: GasDialogsOption, rootDir: string): ResolvedDialog[] {
@@ -187,7 +206,16 @@ export interface BundleDialogsContext {
   outDir: string;
 }
 
-type ViteModule = { build: (config: Record<string, unknown>) => Promise<unknown> };
+type ViteModule = {
+  build: (config: Record<string, unknown>) => Promise<unknown>;
+  version?: string;
+};
+
+// Only the HTML file is copied to outDir, so split chunks would be lost.
+function singleChunkBundlerOptions(viteModule: ViteModule, input: string) {
+  const major = parseViteMajor(viteModule.version);
+  return { [bundlerOptionsKey(major)]: { input, output: singleChunkOutput(major) } };
+}
 
 async function buildOneDialog(
   dialog: ResolvedDialog,
@@ -208,9 +236,7 @@ async function buildOneDialog(
       emptyOutDir: true,
       assetsInlineLimit: 100_000_000,
       cssCodeSplit: false,
-      rollupOptions: {
-        input: dialog.entry,
-      },
+      ...singleChunkBundlerOptions(viteModule, dialog.entry),
     },
     logLevel: "warn",
   });
@@ -227,10 +253,11 @@ async function buildOneDialog(
     }
   }
 
-  if (sourceHtml && existsSync(sourceHtml)) {
-    const destHtmlName = dialog.name.endsWith(".html") ? dialog.name : `${dialog.name}.html`;
-    copyFileSync(sourceHtml, resolve(outDir, destHtmlName));
+  if (!sourceHtml) {
+    throw new Error(`${LOG_PREFIX} Dialog "${dialog.entry}" produced no HTML output.`);
   }
+  const destHtmlName = dialog.name.endsWith(".html") ? dialog.name : `${dialog.name}.html`;
+  copyFileSync(sourceHtml, resolve(outDir, destHtmlName));
 }
 
 /**
@@ -247,11 +274,11 @@ export async function bundleDialogs(
   let viteModule: ViteModule;
   try {
     viteModule = await import("vite");
-  } catch {
-    console.warn(
-      `[@gas-plugin/unplugin] Failed to import "vite". Dialog bundling requires "vite" to be installed.`,
+  } catch (cause) {
+    throw new Error(
+      `${LOG_PREFIX} Failed to import "vite". Dialog bundling requires "vite" to be installed.`,
+      { cause },
     );
-    return;
   }
 
   const tempBaseDir = resolve(context.outDir, ".tmp-dialogs");

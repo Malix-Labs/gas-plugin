@@ -11,6 +11,7 @@ import { dirname, resolve } from "node:path";
 import type { PluginBuild as EsbuildPluginBuild } from "esbuild";
 import { createUnplugin, type UnpluginContextMeta, type UnpluginOptions } from "unplugin";
 import type { BuildEnvironmentOptions, UserConfig as ViteUserConfig } from "vite";
+import { LOG_PREFIX, PLUGIN_NAME } from "./core/constants.js";
 import { bundleDialogs, createSingleFileHtmlPlugin, resolveDialogEntries } from "./core/dialog.js";
 import { detectNamesToProtect } from "./core/globals.js";
 import { copyFilesFlat, resolveIncludeFiles } from "./core/include.js";
@@ -23,6 +24,7 @@ import {
 } from "./core/transforms.js";
 import type { GasPluginOptions, RspackCompiler, WebpackCompiler } from "./core/types.js";
 import { extractFirstInput, findRootDir, processBundle } from "./core/utils.js";
+import { bundlerOptionsKey, parseViteMajor, singleChunkOutput } from "./core/vite-compat.js";
 
 export type { GasPluginOptions, UnpluginContextMeta, UnpluginOptions };
 export {
@@ -37,7 +39,6 @@ export {
 };
 
 const GLOBALS_MARKER = "/* __GAS_GLOBALS__ */";
-const PLUGIN_NAME = "@gas-plugin/unplugin";
 
 export const unpluginFactory = (
   options: GasPluginOptions = {},
@@ -80,7 +81,7 @@ export const unpluginFactory = (
     if (existsSync(src)) {
       copyFileSync(src, dest);
     } else {
-      console.warn(`[${PLUGIN_NAME}] manifest not found: ${manifest}. Skipping copy.`);
+      console.warn(`${LOG_PREFIX} manifest not found: ${manifest}. Skipping copy.`);
     }
 
     if (include.length > 0) {
@@ -95,47 +96,27 @@ export const unpluginFactory = (
     }
     try {
       const req = createRequire(import.meta.url);
-      return Number((req("vite/package.json") as { version: string }).version.split(".")[0]);
+      return parseViteMajor((req("vite/package.json") as { version: string }).version);
     } catch {
       // Fallback: if rolldownOptions exists on user config, assume Vite 8+
       return build.rolldownOptions === undefined ? 5 : 8;
     }
   }
 
-  function buildVite8Config(build: BuildEnvironmentOptions) {
-    const rolldownOptions = build.rolldownOptions ?? {};
-    const rolldownOutput = rolldownOptions.output ?? {};
-    const skipSplit = !(build.lib || Array.isArray(rolldownOptions.input));
+  function buildViteConfig(build: BuildEnvironmentOptions, viteMajor: number) {
+    const key = bundlerOptionsKey(viteMajor);
+    const bundlerOptions = (build[key] ?? {}) as { input?: unknown; output?: object };
+    const skipSplit = !(build.lib || Array.isArray(bundlerOptions.input));
 
     return {
       build: {
         target: build.target ?? "es2020",
         minify: build.minify ?? false,
-        rolldownOptions: {
-          ...rolldownOptions,
+        [key]: {
+          ...bundlerOptions,
           output: {
-            ...rolldownOutput,
-            codeSplitting: skipSplit ? false : undefined,
-          },
-        },
-      },
-    };
-  }
-
-  function buildViteLegacyConfig(build: BuildEnvironmentOptions) {
-    const rollupOptions = build.rollupOptions ?? {};
-    const rollupOutput = rollupOptions.output ?? {};
-    const skipSplit = !(build.lib || Array.isArray(rollupOptions.input));
-
-    return {
-      build: {
-        target: build.target ?? "es2020",
-        minify: build.minify ?? false,
-        rollupOptions: {
-          ...rollupOptions,
-          output: {
-            ...rollupOutput,
-            ...(skipSplit ? { inlineDynamicImports: true } : {}),
+            ...bundlerOptions.output,
+            ...(skipSplit ? singleChunkOutput(viteMajor) : {}),
           },
         },
       },
@@ -145,7 +126,7 @@ export const unpluginFactory = (
   function warnUnmatchedGlobals() {
     for (const name of globals) {
       if (!matchedGlobals.has(name)) {
-        console.warn(`[${PLUGIN_NAME}] globals: "${name}" was not found in any source module`);
+        console.warn(`${LOG_PREFIX} globals: "${name}" was not found in any source module`);
       }
     }
   }
@@ -157,7 +138,6 @@ export const unpluginFactory = (
       writeFileSync(filePath, processed, "utf-8");
     }
   }
-
   function postProcessOutputFiles() {
     if (outFile && existsSync(outFile)) {
       postProcessFile(outFile);
@@ -169,8 +149,9 @@ export const unpluginFactory = (
     const files = readdirSync(resolvedOutDir);
 
     for (const file of files) {
-      if (!/\.[jt]sx?$/.test(file) || file.endsWith(".d.ts")) continue;
-      postProcessFile(resolve(resolvedOutDir, file));
+      if (/\.[jt]sx?$/.test(file) && !file.endsWith(".d.ts")) {
+        postProcessFile(resolve(resolvedOutDir, file));
+      }
     }
   }
 
@@ -249,7 +230,7 @@ export const unpluginFactory = (
         afterEmit?: {
           tapAsync: (
             name: string,
-            cb: (_compilation: unknown, callback: () => void) => void,
+            cb: (_compilation: unknown, callback: (err?: Error) => void) => void,
           ) => void;
         };
       };
@@ -302,17 +283,23 @@ export const unpluginFactory = (
       c.hooks.compilation.tap(PLUGIN_NAME, tapProcessAssets);
     }
 
-    c.hooks?.afterEmit?.tapAsync(PLUGIN_NAME, (_compilation: unknown, callback: () => void) => {
-      if (!processedInCompilation) {
-        postProcessOutputFiles();
-      }
-      const res = handleBundleClosing();
-      if (res && typeof res.then === "function") {
-        res.then(() => callback()).catch(() => callback());
-      } else {
-        callback();
-      }
-    });
+    c.hooks?.afterEmit?.tapAsync(
+      PLUGIN_NAME,
+      (_compilation: unknown, callback: (err?: Error) => void) => {
+        if (!processedInCompilation) {
+          postProcessOutputFiles();
+        }
+        const pending = handleBundleClosing();
+        if (!pending) {
+          callback();
+          return;
+        }
+        pending.then(
+          () => callback(),
+          (err: unknown) => callback(err instanceof Error ? err : new Error(String(err))),
+        );
+      },
+    );
   }
 
   function handleBundleClosing(): Promise<void> | void {
@@ -356,8 +343,7 @@ export const unpluginFactory = (
       config(config: ViteUserConfig) {
         handledByFramework = true;
         const build: BuildEnvironmentOptions = config.build ?? {};
-        const viteMajor = detectViteMajor(build);
-        return viteMajor >= 8 ? buildVite8Config(build) : buildViteLegacyConfig(build);
+        return buildViteConfig(build, detectViteMajor(build));
       },
 
       configResolved(config: { root: string; build: { outDir: string } }) {
@@ -392,7 +378,7 @@ export const unpluginFactory = (
           opts.format = "esm";
         } else if (opts.format === "iife") {
           console.warn(
-            `[${PLUGIN_NAME}] esbuild format "iife" wraps output in a closure, preventing GAS from detecting global triggers. Consider using format "esm".`,
+            `${LOG_PREFIX} esbuild format "iife" wraps output in a closure, preventing GAS from detecting global triggers. Consider using format "esm".`,
           );
         }
 
